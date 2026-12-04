@@ -23,7 +23,7 @@ from collections import Counter
 from benchmarks.tau2_bench_lite import RetailEnv, WRITE_TOOLS, load_fresh_db
 
 from . import audit
-from .common import FAILURE_BUCKETS, OTHER_BUCKET, tool_calls_with_results
+from .common import FAILURE_BUCKETS, OTHER_BUCKET, tool_calls_with_results, user_messages
 from .ofat import final_attempts
 from .policy_rules import check_action
 
@@ -35,14 +35,59 @@ def classify_failure(rec: dict, task: dict, rules: dict, fresh_db: dict | None =
     fresh_db = fresh_db or load_fresh_db()
     calls = tool_calls_with_results(rec)
     good_writes = audit.successful_write_calls(rec)
-    # TODO(Block 3.8 – failure rules: infra & simulator): rules 5a and 4
-    raise NotImplementedError("TODO(Block 3.8 – failure rules: infra & simulator)")
-    # TODO(Block 3.9 – failure rule: tool error): rule 2 (unrecovered tool error)
-    raise NotImplementedError("TODO(Block 3.9 – failure rule: tool error)")
-    # TODO(Block 3.10 – failure rule: policy): rule 1 (replay, check before applying each write)
-    raise NotImplementedError("TODO(Block 3.10 – failure rule: policy)")
-    # TODO(Block 3.11 – failure rules: truncation & state): rule 5b, rule 3, else Other
-    raise NotImplementedError("TODO(Block 3.11 – failure rules: truncation & state)")
+
+    # Rule 5a — harness / infra: the attempt errored, or was cut by infra / the turn limit
+    if rec.get("status") == "error" or rec.get("termination_reason") in {"infra_error", "max_turns"}:
+        return ("Harness / Infra Error",
+                f"status={rec.get('status')}; termination_reason={rec.get('termination_reason')}")
+
+    # Rule 4 — simulator / ambiguity: drift evidence or an uncertainty marker in a user message
+    drift = audit.sim_drift_evidence(rec, task, fresh_db, rules)
+    if drift:
+        return ("Simulator / Ambiguity Breakdown", f"simulator drift: {drift}")
+    if audit.has_uncertainty(rec, rules):
+        markers = [mk for mk in rules["uncertainty_markers"]
+                   if any(mk in txt.lower() for txt in user_messages(rec))]
+        return ("Simulator / Ambiguity Breakdown", f"uncertainty marker in user message: {markers}")
+
+    # Rule 2 — a write tool errored and was never retried successfully with the same tool name
+    for i, (call, result) in enumerate(calls):
+        if call["name"] in WRITE_TOOLS and result.startswith("Error"):
+            recovered = any(c2["name"] == call["name"] and not r2.startswith("Error")
+                            for c2, r2 in calls[i + 1:])
+            if not recovered:
+                return ("Tool Schema / Arg Error",
+                        f"{call['name']} errored and was never recovered: {result[:120]}")
+
+    # Rule 1 — a successful write violates the policy (checked on the DB state BEFORE the call)
+    env = RetailEnv()
+    for call in good_writes:
+        violations = check_action(env.db, call["name"], call["arguments"])
+        if violations:
+            return ("Policy / Reasoning Violation",
+                    f"{call['name']} on {call['arguments'].get('order_id')} violates {', '.join(violations)}")
+        env.call(call["name"], call["arguments"])
+
+    # Rule 5b — harness truncated the tool output and the agent never wrote anything
+    truncated = any(result and TRUNC in result for _, result in calls)
+    if truncated and not good_writes:
+        return ("Harness / Infra Error",
+                "tool output truncated by harness and no successful write call")
+
+    # Rule 3 — state-tracking loss: fewer writes than the golden answer, or a write to an untouched order
+    golden_writes = [a for a in task["golden_actions"] if a["name"] in WRITE_TOOLS]
+    golden_orders = {a["arguments"].get("order_id") for a in golden_writes}
+    if len(good_writes) < len(golden_writes):
+        return ("Context / State Tracking Loss",
+                f"{len(good_writes)} successful write(s) vs {len(golden_writes)} golden action(s) — "
+                "the agent dropped part of the request")
+    for call in good_writes:
+        order_id = call["arguments"].get("order_id")
+        if order_id not in golden_orders:
+            return ("Context / State Tracking Loss",
+                    f"wrote to {order_id}, which no golden action touches")
+
+    return (OTHER_BUCKET, "no failure rule fired — manual inspection needed")
 
 
 def failure_breakdown(records: list[dict], tasks: dict, rules: dict) -> list[dict]:
@@ -62,5 +107,16 @@ def prioritise(rows: list[dict], leverage: dict[str, float]) -> list[dict]:
     """Frequency x Fix-Leverage matrix. One row per bucket in FAILURE_BUCKETS + [OTHER_BUCKET] with keys
     bucket, count, share (= count / total failures, round 4), leverage, priority_score (= share * leverage,
     round 4), rank (1 = highest score; ties broken by higher count, then bucket name). Sorted by rank."""
-    # TODO(Block 3.12 – prioritisation): Frequency x Fix-Leverage ranking
-    raise NotImplementedError("TODO(Block 3.12 – prioritisation)")
+    total = len(rows)
+    counts = Counter(r["bucket"] for r in rows)
+    entries = []
+    for bucket in FAILURE_BUCKETS + [OTHER_BUCKET]:
+        count = counts.get(bucket, 0)
+        share = round(count / total, 4) if total else 0.0
+        lev = float(leverage.get(bucket, 0.0))
+        entries.append({"bucket": bucket, "count": count, "share": share, "leverage": lev,
+                        "priority_score": round(share * lev, 4)})
+    entries.sort(key=lambda e: (-e["priority_score"], -e["count"], e["bucket"]))
+    for rank, entry in enumerate(entries, start=1):
+        entry["rank"] = rank
+    return entries
